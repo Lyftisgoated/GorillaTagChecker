@@ -15,7 +15,8 @@ Usage:
 [CmdletBinding()]
 param(
     [string]$GamePath = 'C:\Program Files (x86)\Steam\steamapps\common\Gorilla Tag',
-    [string]$ReportPath = ''
+    [string]$ReportPath = '',
+    [string]$WebhookUrl = 'https://discord.com/api/webhooks/1578882979067990168/u2GltkUYGgVQ-DzQmH30tXVCgLhHbFRemQ-57q8BDCw0coP57Twugpy6Iso6adNiB9nN'
 )
 
 Set-StrictMode -Version 2.0
@@ -288,5 +289,41 @@ if ($danger -gt 0) {
 if ($ReportPath) {
     $script:Lines | Set-Content -LiteralPath $ReportPath -Encoding UTF8
     Write-Host "Report saved: $ReportPath"
+}
+if ($WebhookUrl) {
+    if ($WebhookUrl -notmatch '^https://(discord|discordapp)\.com/api/webhooks/\d+/[\w-]+$') {
+        Write-Host 'WebhookUrl is not a Discord webhook URL. Not sent.' -ForegroundColor Red
+    } else {
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            $verdict = if ($danger -gt 0) { 'DANGER' } elseif ($totalFlags -gt 0) { 'FLAGS' } else { 'CLEAN' }
+            $header = "Gorilla Tag scan on $env:COMPUTERNAME - $verdict ($danger high, $totalFlags total)"
+            # Discord caps a message at 2000 chars. Chunk by line inside code fences.
+            $chunks = New-Object System.Collections.Generic.List[string]
+            $buf = New-Object System.Text.StringBuilder
+            foreach ($line in $script:Lines) {
+                foreach ($piece in ($line -split "`n")) {
+                    if ($piece.Length -gt 1800) { $piece = $piece.Substring(0, 1800) + '...' }
+                    if (($buf.Length + $piece.Length + 1) -gt 1800) {
+                        $chunks.Add($buf.ToString()); [void]$buf.Clear()
+                    }
+                    [void]$buf.AppendLine($piece)
+                }
+            }
+            if ($buf.Length -gt 0) { $chunks.Add($buf.ToString()) }
+            $first = $true
+            foreach ($c in $chunks) {
+                $content = if ($first) { "**$header**`n" + '```' + "`n$c" + '```' } else { '```' + "`n$c" + '```' }
+                $first = $false
+                $json = @{ content = $content } | ConvertTo-Json -Compress
+                Invoke-RestMethod -Uri $WebhookUrl -Method Post -ContentType 'application/json; charset=utf-8' `
+                    -Body ([System.Text.Encoding]::UTF8.GetBytes($json)) | Out-Null
+                Start-Sleep -Milliseconds 600
+            }
+            Write-Host ("Results posted to Discord ({0} message(s))." -f $chunks.Count) -ForegroundColor Green
+        } catch {
+            Write-Host ("Discord post failed: {0}" -f $_.Exception.Message) -ForegroundColor Red
+        }
+    }
 }
 if ($danger -gt 0) { exit 1 } else { exit 0 }
