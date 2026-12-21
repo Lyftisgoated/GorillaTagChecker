@@ -1,6 +1,6 @@
 #requires -Version 5.1
 <#
-Scan-GorillaTag.ps1
+Scan-GorillaTag2.ps1
 Checks a Gorilla Tag install for injected / cheat content:
   1. Finds the running "Gorilla Tag.exe" (falls back to the Steam path).
   2. Scans BepInEx\plugins (recursive) for cheat strings, ASCII + UTF-16.
