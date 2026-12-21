@@ -83,6 +83,27 @@ $SuspectModuleRegex  = '(?i)^(prism|whis|.*inject|.*loader)\w*\.dll$'
 $FlagScore   = 3
 $DangerScore = 6
 
+# Allowlist — Olivia's own injector. Hashes first (survives rename and move),
+# path prefix second (covers rebuilds that change the hash).
+$AllowSha256 = @{
+    '975849605510A8B5DFE59F33F6868FD8B009381F579E7A1AEE14D59E9A18C29B' = 'gt_loader.dll (owner build)'
+    'A6579E6D30D015B4D8B5FDBC6C22ECF98A86B37FFD89CDEFC899B304CFD415E0' = 'gt_watcher.exe (owner build)'
+    'C0378660DBA64F2074F96EA0679DD3716F895FA2AE53F6140920099399683D59' = 'DonnyTest.dll (owner mod)'
+}
+$AllowPathPrefixes = @(
+    'C:\Users\lyftc\Downloads\GTInjector\'
+)
+$AllowProcNames = @('gt_watcher', 'gt_loader')
+
+function Test-Allowed {
+    param([string]$Path, [string]$Sha256)
+    if ($Sha256 -and $AllowSha256.ContainsKey($Sha256)) { return $AllowSha256[$Sha256] }
+    foreach ($p in $AllowPathPrefixes) {
+        if ($Path.StartsWith($p, [StringComparison]::OrdinalIgnoreCase)) { return "path-allowlisted ($p)" }
+    }
+    return $null
+}
+
 # Extensions that can carry code inside plugins\.
 $CodeExt = @('.dll', '.exe', '.asi', '.mono', '.bin', '.dat', '.cs', '.lua', '.ps1', '.bat', '.cmd')
 
@@ -313,20 +334,4 @@ if (-not $proc) {
         foreach ($m in $monoLoaded) { Write-Report ("mono runtime: {0}" -f $m.FileName) }
         foreach ($m in $mods) {
             $path = $m.FileName
-            if ($path.StartsWith($GamePath, [StringComparison]::OrdinalIgnoreCase)) { continue }
-            $trusted = $false
-            foreach ($root in $TrustedRoots) {
-                if ($path.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { $trusted = $true; break }
-            }
-            if ($trusted) { continue }
-            $sig = Get-AuthenticodeSignature -LiteralPath $path -ErrorAction SilentlyContinue
-            $status = if ($sig) { $sig.Status } else { 'Unknown' }
-            $color = if ($status -eq 'Valid') { [ConsoleColor]::Gray } else { [ConsoleColor]::Red }
-            if ($status -ne 'Valid') { $totalFlags++; $danger++ }
-            Write-Report ("[{0}] outside game folder: {1}" -f $status, $path) $color
-        }
-        # Game-folder modules that are not part of the stock layout.
-        foreach ($m in $mods) {
-            $path = $m.FileName
-            if (-not $path.StartsWith($GamePath, [StringComparison]::OrdinalIgnoreCase)) { continue }
- 
+            if ($path.StartsWith($GamePath, [StringComparison]::OrdinalIgnoreCase))
