@@ -334,4 +334,246 @@ if (-not $proc) {
         foreach ($m in $monoLoaded) { Write-Report ("mono runtime: {0}" -f $m.FileName) }
         foreach ($m in $mods) {
             $path = $m.FileName
-            if ($path.StartsWith($GamePath, [StringComparison]::OrdinalIgnoreCase))
+            if ($path.StartsWith($GamePath, [StringComparison]::OrdinalIgnoreCase)) { continue }
+            $trusted = $false
+            foreach ($root in $TrustedRoots) {
+                if ($path.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { $trusted = $true; break }
+            }
+            if ($trusted) { continue }
+            $sig = Get-AuthenticodeSignature -LiteralPath $path -ErrorAction SilentlyContinue
+            $status = if ($sig) { $sig.Status } else { 'Unknown' }
+            $color = if ($status -eq 'Valid') { [ConsoleColor]::Gray } else { [ConsoleColor]::Red }
+            $why = Test-Allowed -Path $path -Sha256 ((Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash)
+            if ($why) {
+                Write-Report ("[ALLOW] module: {0}  ({1})" -f $path, $why) DarkGray
+                continue
+            }
+            if ($status -ne 'Valid') { $totalFlags++; $danger++ }
+            Write-Report ("[{0}] outside game folder: {1}" -f $status, $path) $color
+        }
+        # Game-folder modules that are not part of the stock layout.
+        foreach ($m in $mods) {
+            $path = $m.FileName
+            if (-not $path.StartsWith($GamePath, [StringComparison]::OrdinalIgnoreCase)) { continue }
+            if ($path.StartsWith($pluginsDir, [StringComparison]::OrdinalIgnoreCase)) {
+                Write-Report ("[FLAG] native module loaded from plugins: {0}" -f $path) Yellow
+                $totalFlags++
+            }
+        }
+    } catch {
+        Write-Report ("Module list failed: {0}. Re-run from an elevated prompt." -f $_.Exception.Message) Yellow
+    }
+
+    # Hand-mapped / injected managed code leaves no module. Count of managed AppDomain
+    # assemblies is not visible from outside the process; flag as a limit, not a pass.
+    Write-Report 'Limit: Mono-injected assemblies loaded from memory leave no file and no module entry; this script cannot see them from outside.' Yellow
+}
+
+# ---- 6a. scan user-accessible folders for injector logic -------------------
+Write-Report "`n-- Injector-logic sweep --" Cyan
+$sweepRoots = @(
+    (Join-Path $env:USERPROFILE 'Downloads'),
+    (Join-Path $env:USERPROFILE 'Desktop'),
+    $env:TEMP,
+    (Join-Path $env:LOCALAPPDATA 'Temp')
+) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique
+$sweepHits = 0
+$sweepScanned = 0
+foreach ($root in $sweepRoots) {
+    $cands = Get-ChildItem -LiteralPath $root -Recurse -Depth 3 -File -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Extension -in '.exe', '.dll' -and $_.Length -lt 20MB -and $_.Length -gt 4KB }
+    foreach ($f in $cands) {
+        $sweepScanned++
+        # Quick pre-filter: read first 1 MB and bail if no Mono/remote-code strings at all.
+        try {
+            $fs = [System.IO.File]::OpenRead($f.FullName)
+            $head = New-Object byte[] ([Math]::Min(1MB, $f.Length))
+            [void]$fs.Read($head, 0, $head.Length); $fs.Dispose()
+        } catch { continue }
+        $headTxt = [Text.Encoding]::GetEncoding(28591).GetString($head)
+        if ($headTxt -notmatch '(?i)mono_|CreateRemoteThread|ResolveMonoExports') { continue }
+        try { $bytes = [System.IO.File]::ReadAllBytes($f.FullName) } catch { continue }
+        $logic = Find-InjectorLogic -Bytes $bytes
+        if ($logic.Count -ge 1) {
+            $hits = Find-CheatStrings -Bytes $bytes | Where-Object { $_.W -ge 3 }
+            # Require either a Mono-specific logic group (not remote-code alone) or
+            # a weight-3 cheat string. Legitimate dev tools, browsers and antivirus
+            # frequently carry OpenProcess/VirtualAllocEx/CreateRemoteThread.
+            $monoLogic = $logic | Where-Object { $_ -match 'Mono|ResolveMono' }
+            if ($monoLogic.Count -ge 1 -or $hits.Count -ge 1) {
+                $sha = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash
+                $why = Test-Allowed -Path $f.FullName -Sha256 $sha
+                if ($why) { Write-Report ("[ALLOW] {0}  ({1})" -f $f.FullName, $why) DarkGray; continue }
+                Write-Report ("[DANGER] injector-logic match: {0}" -f $f.FullName) Red
+                Write-Report ("    sha256 {0}" -f $sha) Red
+                foreach ($g in $logic) { Write-Report ("    logic: {0}" -f $g) Red }
+                if ($hits.Count -gt 0) {
+                    $names = ($hits | ForEach-Object { $_.S }) -join ', '
+                    Write-Report ("    strings: {0}" -f $names) Red
+                }
+                $danger++; $totalFlags++; $sweepHits++
+            }
+        }
+    }
+}
+Write-Report ("Scanned {0} candidate file(s) across user folders; {1} injector match(es)." -f $sweepScanned, $sweepHits)
+
+# ---- 6b. running processes with injector logic -----------------------------
+Write-Report "`n-- Running-process check --" Cyan
+try {
+    $allProcs = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $PID -and $_.ProcessName -ne 'Gorilla Tag' }
+    foreach ($rp in $allProcs) {
+        try {
+            $exe = $rp.MainModule.FileName
+        } catch { continue }
+        if (-not $exe -or -not (Test-Path -LiteralPath $exe)) { continue }
+        # Skip known trusted roots to keep this cheap.
+        $trusted = $false
+        foreach ($root in $TrustedRoots) { if ($exe.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { $trusted = $true; break } }
+        if ($trusted) { continue }
+        # Skip signed binaries from well-known publishers; cheats are almost always unsigned.
+        $sig = Get-AuthenticodeSignature -LiteralPath $exe -ErrorAction SilentlyContinue
+        if ($sig -and $sig.Status -eq 'Valid') { continue }
+        $fi = Get-Item -LiteralPath $exe -ErrorAction SilentlyContinue
+        if (-not $fi -or $fi.Length -gt 50MB) { continue }
+        try { $bytes = [System.IO.File]::ReadAllBytes($exe) } catch { continue }
+        $logic = Find-InjectorLogic -Bytes $bytes
+        if ($logic.Count -ge 1) {
+            $hits = Find-CheatStrings -Bytes $bytes | Where-Object { $_.W -ge 3 }
+            $monoLogic = $logic | Where-Object { $_ -match 'Mono|ResolveMono' }
+            if ($monoLogic.Count -ge 1 -or $hits.Count -ge 1) {
+                $sha = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+                $why = Test-Allowed -Path $exe -Sha256 $sha
+                if ($why -or ($AllowProcNames -contains $rp.ProcessName)) {
+                    $reason = if ($why) { $why } else { 'owner process name' }
+                    Write-Report ("[ALLOW] running: {0} PID {1}  ({2})" -f $rp.ProcessName, $rp.Id, $reason) DarkGray
+                    continue
+                }
+                Write-Report ("[DANGER] running injector: {0} PID {1} ({2})" -f $rp.ProcessName, $rp.Id, $exe) Red
+                foreach ($g in $logic) { Write-Report ("    logic: {0}" -f $g) Red }
+                $danger++; $totalFlags++
+            }
+        }
+    }
+} catch {
+    Write-Report ("Process sweep failed: {0}" -f $_.Exception.Message) Yellow
+}
+
+# ---- 6c. BepInEx core tampering ---------------------------------------------
+$bepRoot = Join-Path $GamePath 'BepInEx'
+foreach ($sub in @('core', 'patchers', 'config')) {
+    $d = Join-Path $bepRoot $sub
+    if (-not (Test-Path -LiteralPath $d)) { continue }
+    $dlls = Get-ChildItem -LiteralPath $d -Recurse -File -Filter *.dll -Force -ErrorAction SilentlyContinue
+    foreach ($f in $dlls) {
+        try { $bytes = [System.IO.File]::ReadAllBytes($f.FullName) } catch { continue }
+        $logic = Find-InjectorLogic -Bytes $bytes
+        $hits = Find-CheatStrings -Bytes $bytes | Where-Object { $_.W -ge 3 }
+        if ($logic.Count -ge 1 -or $hits.Count -ge 1) {
+            Write-Report ("[DANGER] BepInEx\{0} tampered: {1}" -f $sub, $f.FullName) Red
+            foreach ($g in $logic) { Write-Report ("    logic: {0}" -f $g) Red }
+            if ($hits.Count -gt 0) { Write-Report ("    strings: {0}" -f (($hits|%{$_.S}) -join ', ')) Red }
+            $danger++; $totalFlags++
+        }
+    }
+}
+
+# ---- 6. known injector artifacts --------------------------------------------
+Write-Report "`n-- Known injectors --" Cyan
+foreach ($pn in $KnownInjectorProcs) {
+    $ip = Get-Process -Name $pn -ErrorAction SilentlyContinue
+    foreach ($x in $ip) {
+        Write-Report ("[DANGER] injector process running: {0} PID {1}" -f $x.ProcessName, $x.Id) Red
+        $danger++; $totalFlags++
+    }
+}
+if ($proc) {
+    try {
+        foreach ($m in @($proc.Modules)) {
+            if ($m.ModuleName -match $SuspectModuleRegex -or ($KnownInjectorNames -contains $m.ModuleName)) {
+                Write-Report ("[DANGER] suspect module in game process: {0}" -f $m.FileName) Red
+                $danger++; $totalFlags++
+            }
+        }
+    } catch { }
+}
+$searchRoots = @($GamePath,
+    (Join-Path $env:USERPROFILE 'Downloads'),
+    (Join-Path $env:USERPROFILE 'Desktop'),
+    $env:TEMP) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+$seen = 0
+foreach ($root in $searchRoots) {
+    $depth = if ($root -eq $GamePath) { 6 } else { 3 }
+    foreach ($pattern in $KnownInjectorNames) {
+        $found = Get-ChildItem -LiteralPath $root -Recurse -Depth $depth -File -Filter $pattern -Force -ErrorAction SilentlyContinue
+        foreach ($f in $found) {
+            Write-Report ("[DANGER] known injector file: {0}" -f $f.FullName) Red
+            $danger++; $totalFlags++; $seen++
+        }
+    }
+    # hash every exe/dll of injector-like size in user folders against the known list
+    if ($root -ne $GamePath) {
+        $cands = Get-ChildItem -LiteralPath $root -Recurse -Depth $depth -File -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Extension -in '.exe', '.dll' -and $_.Length -lt 20MB }
+        foreach ($f in $cands) {
+            try { $h = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash } catch { continue }
+            if ($KnownInjectorSha256.ContainsKey($h)) {
+                Write-Report ("[DANGER] hash match ({0}): {1}" -f $KnownInjectorSha256[$h], $f.FullName) Red
+                $danger++; $totalFlags++; $seen++
+            }
+        }
+    }
+}
+if ($seen -eq 0 -and $totalFlags -eq 0) { Write-Report 'No known injector artifacts found.' Green }
+
+# ---- summary ----------------------------------------------------------------
+Write-Report "`n== Summary ==" Cyan
+if ($danger -gt 0) {
+    Write-Report ("{0} high-severity finding(s), {1} total flag(s). Review the DANGER lines above." -f $danger, $totalFlags) Red
+} elseif ($totalFlags -gt 0) {
+    Write-Report ("{0} flag(s). Review manually; weak strings also appear in legitimate mods." -f $totalFlags) Yellow
+} else {
+    Write-Report 'No flags raised by the string and module checks.' Green
+}
+
+if ($ReportPath) {
+    $script:Lines | Set-Content -LiteralPath $ReportPath -Encoding UTF8
+    Write-Host "Report saved: $ReportPath"
+}
+if ($WebhookUrl) {
+    if ($WebhookUrl -notmatch '^https://(discord|discordapp)\.com/api/webhooks/\d+/[\w-]+$') {
+        Write-Host 'WebhookUrl is not a Discord webhook URL. Not sent.' -ForegroundColor Red
+    } else {
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            $verdict = if ($danger -gt 0) { 'DANGER' } elseif ($totalFlags -gt 0) { 'FLAGS' } else { 'CLEAN' }
+            $header = "Gorilla Tag scan on $env:COMPUTERNAME - $verdict ($danger high, $totalFlags total)"
+            # Discord caps a message at 2000 chars. Chunk by line inside code fences.
+            $chunks = New-Object System.Collections.Generic.List[string]
+            $buf = New-Object System.Text.StringBuilder
+            foreach ($line in $script:Lines) {
+                foreach ($piece in ($line -split "`n")) {
+                    if ($piece.Length -gt 1800) { $piece = $piece.Substring(0, 1800) + '...' }
+                    if (($buf.Length + $piece.Length + 1) -gt 1800) {
+                        $chunks.Add($buf.ToString()); [void]$buf.Clear()
+                    }
+                    [void]$buf.AppendLine($piece)
+                }
+            }
+            if ($buf.Length -gt 0) { $chunks.Add($buf.ToString()) }
+            $first = $true
+            foreach ($c in $chunks) {
+                $content = if ($first) { "**$header**`n" + '```' + "`n$c" + '```' } else { '```' + "`n$c" + '```' }
+                $first = $false
+                $json = @{ content = $content } | ConvertTo-Json -Compress
+                Invoke-RestMethod -Uri $WebhookUrl -Method Post -ContentType 'application/json; charset=utf-8' `
+                    -Body ([System.Text.Encoding]::UTF8.GetBytes($json)) | Out-Null
+                Start-Sleep -Milliseconds 600
+            }
+            Write-Host ("Results posted to Discord ({0} message(s))." -f $chunks.Count) -ForegroundColor Green
+        } catch {
+            Write-Host ("Discord post failed: {0}" -f $_.Exception.Message) -ForegroundColor Red
+        }
+    }
+}
+if ($danger -gt 0) { exit 1 } else { exit 0 }
