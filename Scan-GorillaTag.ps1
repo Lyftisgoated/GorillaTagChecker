@@ -53,8 +53,31 @@ $CheatStrings = @(
     @{ S = 'mono_assembly_load_from_full'; W = 3 }, @{ S = 'mono_class_get_method_from_name'; W = 3 },
     @{ S = 'WriteProcessMemory'; W = 2 }, @{ S = 'CreateRemoteThread'; W = 3 },
     @{ S = 'VirtualAllocEx';  W = 2 }, @{ S = 'LoadLibraryA';  W = 1 },
-    @{ S = 'SetWindowsHookEx';W = 1 }
+    @{ S = 'SetWindowsHookEx';W = 1 },
+    # PrismInjector.exe (static read of the sample, 90,624 bytes, 2026-12-21)
+    @{ S = 'prism_inj';       W = 3 }, @{ S = 'prism.dll';     W = 3 },
+    @{ S = 'prism_settings';  W = 3 }, @{ S = 'prism_saved';   W = 3 },
+    @{ S = 'PrismInjector';   W = 3 }, @{ S = 'PrismLoader';   W = 3 },
+    @{ S = 'Prism Pull';      W = 3 }, @{ S = 'MonoInjector';  W = 3 },
+    @{ S = 'ResolveMonoExports'; W = 3 }, @{ S = 'PrismMod';   W = 3 },
+    # Whis.exe / WhisCrack (static read of the sample, 17,358,848 bytes, 2026-12-21)
+    @{ S = 'WhisCrack';       W = 3 }, @{ S = 'WhisGtag';      W = 3 },
+    @{ S = 'FindAnyWhisWindow'; W = 3 }, @{ S = 'gorilla-tag-core'; W = 3 },
+    @{ S = 'Login bypass failed'; W = 3 }, @{ S = 'Press Insert in-game to toggle the menu'; W = 3 },
+    @{ S = '"product":"gorilla-tag"'; W = 3 }, @{ S = 'fake-token'; W = 3 }
 ) | Where-Object { $_.W -gt 0 }
+
+# Known injector artifacts. File names are matched case-insensitively.
+$KnownInjectorNames  = @(
+    'PrismInjector.exe', 'prism.dll', 'prism_settings.dat', 'prism_saved.dat', 'prism_inj*',
+    'Whis.exe', 'WhisCrack.exe', 'gorilla-tag-core.exe'
+)
+$KnownInjectorSha256 = @{
+    '79B2BE30BA66FE2F5D7526235AF63F591CD3FBFEE8C043429E62971E3EE51089' = 'PrismInjector.exe'
+    '268DF41F670C88D105858D4DDD1EEF75FCCF160CE9D348DF61CEFDDF1CB68705' = 'Whis.exe'
+}
+$KnownInjectorProcs  = @('PrismInjector', 'Whis', 'WhisCrack', 'gorilla-tag-core')
+$SuspectModuleRegex  = '(?i)^(prism|whis|.*inject|.*loader)\w*\.dll$'
 
 # Score thresholds per file.
 $FlagScore   = 3
@@ -62,6 +85,29 @@ $DangerScore = 6
 
 # Extensions that can carry code inside plugins\.
 $CodeExt = @('.dll', '.exe', '.asi', '.mono', '.bin', '.dat', '.cs', '.lua', '.ps1', '.bat', '.cmd')
+
+# Mono-injection call chain. A file carrying every member of a group is near-certain
+# a Mono injector (Prism, Whis, forks): finds the Mono runtime, allocates in the
+# target, writes shellcode, spins a remote thread, resolves the Mono exports,
+# attaches a thread, opens the embedded assembly, grabs the root domain, invokes.
+$InjectorCallGroups = @(
+    @{
+        Name = 'remote-code-injection (OpenProcess/VirtualAllocEx/WriteProcessMemory/CreateRemoteThread)'
+        Needs = @('OpenProcess', 'VirtualAllocEx', 'WriteProcessMemory', 'CreateRemoteThread')
+    },
+    @{
+        Name = 'Mono-export resolution (mono_get_root_domain + mono_runtime_invoke + mono_assembly_open)'
+        Needs = @('mono_get_root_domain', 'mono_runtime_invoke', 'mono_assembly_open')
+    },
+    @{
+        Name = 'Mono thread attach + image load (mono_thread_attach + mono_image_open_from_data + mono_assembly_load_from_full)'
+        Needs = @('mono_thread_attach', 'mono_image_open_from_data', 'mono_assembly_load_from_full')
+    },
+    @{
+        Name = 'process-enum + Mono resolve (FindMonoProcesses/IsWow64Process + ResolveMonoExports)'
+        Needs = @('IsWow64Process', 'ResolveMonoExports')
+    }
+)
 
 # Modules that are expected inside the game process outside the game folder.
 $TrustedRoots = @(
@@ -107,7 +153,25 @@ function Find-CheatStrings {
             }
         }
     }
-    return $hits
+    return ,$hits
+}
+
+function Find-InjectorLogic {
+    param([byte[]]$Bytes)
+    $views = Get-FileText -Bytes $Bytes
+    $matched = New-Object System.Collections.Generic.List[string]
+    foreach ($group in $InjectorCallGroups) {
+        $all = $true
+        foreach ($need in $group.Needs) {
+            $seen = $false
+            foreach ($v in $views) {
+                if ($v.IndexOf($need, [StringComparison]::Ordinal) -ge 0) { $seen = $true; break }
+            }
+            if (-not $seen) { $all = $false; break }
+        }
+        if ($all) { $matched.Add($group.Name) }
+    }
+    return ,$matched
 }
 
 function Test-IsManaged {
@@ -182,6 +246,8 @@ if (-not (Test-Path -LiteralPath $pluginsDir)) {
         $hits = Find-CheatStrings -Bytes $bytes
         $score = 0
         foreach ($h in $hits) { $score += $h.W }
+        $logic = Find-InjectorLogic -Bytes $bytes
+        if ($logic.Count -gt 0) { $score += 10 * $logic.Count }
         $managed = Test-IsManaged -Bytes $bytes
         $sha = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
         $rel = $file.FullName.Substring($pluginsDir.Length).TrimStart('\')
@@ -201,6 +267,7 @@ if (-not (Test-Path -LiteralPath $pluginsDir)) {
                 $names = ($hits | Sort-Object { -$_.W } | ForEach-Object { "{0}({1})" -f $_.S, $_.W }) -join ', '
                 Write-Report ("    strings: {0}" -f $names) $color
             }
+            foreach ($g in $logic) { Write-Report ("    injector logic: {0}" -f $g) $color }
         }
     }
 }
@@ -262,68 +329,4 @@ if (-not $proc) {
         foreach ($m in $mods) {
             $path = $m.FileName
             if (-not $path.StartsWith($GamePath, [StringComparison]::OrdinalIgnoreCase)) { continue }
-            if ($path.StartsWith($pluginsDir, [StringComparison]::OrdinalIgnoreCase)) {
-                Write-Report ("[FLAG] native module loaded from plugins: {0}" -f $path) Yellow
-                $totalFlags++
-            }
-        }
-    } catch {
-        Write-Report ("Module list failed: {0}. Re-run from an elevated prompt." -f $_.Exception.Message) Yellow
-    }
-
-    # Hand-mapped / injected managed code leaves no module. Count of managed AppDomain
-    # assemblies is not visible from outside the process; flag as a limit, not a pass.
-    Write-Report 'Limit: Mono-injected assemblies loaded from memory leave no file and no module entry; this script cannot see them from outside.' Yellow
-}
-
-# ---- summary ----------------------------------------------------------------
-Write-Report "`n== Summary ==" Cyan
-if ($danger -gt 0) {
-    Write-Report ("{0} high-severity finding(s), {1} total flag(s). Review the DANGER lines above." -f $danger, $totalFlags) Red
-} elseif ($totalFlags -gt 0) {
-    Write-Report ("{0} flag(s). Review manually; weak strings also appear in legitimate mods." -f $totalFlags) Yellow
-} else {
-    Write-Report 'No flags raised by the string and module checks.' Green
-}
-
-if ($ReportPath) {
-    $script:Lines | Set-Content -LiteralPath $ReportPath -Encoding UTF8
-    Write-Host "Report saved: $ReportPath"
-}
-if ($WebhookUrl) {
-    if ($WebhookUrl -notmatch '^https://(discord|discordapp)\.com/api/webhooks/\d+/[\w-]+$') {
-        Write-Host 'WebhookUrl is not a Discord webhook URL. Not sent.' -ForegroundColor Red
-    } else {
-        try {
-            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-            $verdict = if ($danger -gt 0) { 'DANGER' } elseif ($totalFlags -gt 0) { 'FLAGS' } else { 'CLEAN' }
-            $header = "Gorilla Tag scan on $env:COMPUTERNAME - $verdict ($danger high, $totalFlags total)"
-            # Discord caps a message at 2000 chars. Chunk by line inside code fences.
-            $chunks = New-Object System.Collections.Generic.List[string]
-            $buf = New-Object System.Text.StringBuilder
-            foreach ($line in $script:Lines) {
-                foreach ($piece in ($line -split "`n")) {
-                    if ($piece.Length -gt 1800) { $piece = $piece.Substring(0, 1800) + '...' }
-                    if (($buf.Length + $piece.Length + 1) -gt 1800) {
-                        $chunks.Add($buf.ToString()); [void]$buf.Clear()
-                    }
-                    [void]$buf.AppendLine($piece)
-                }
-            }
-            if ($buf.Length -gt 0) { $chunks.Add($buf.ToString()) }
-            $first = $true
-            foreach ($c in $chunks) {
-                $content = if ($first) { "**$header**`n" + '```' + "`n$c" + '```' } else { '```' + "`n$c" + '```' }
-                $first = $false
-                $json = @{ content = $content } | ConvertTo-Json -Compress
-                Invoke-RestMethod -Uri $WebhookUrl -Method Post -ContentType 'application/json; charset=utf-8' `
-                    -Body ([System.Text.Encoding]::UTF8.GetBytes($json)) | Out-Null
-                Start-Sleep -Milliseconds 600
-            }
-            Write-Host ("Results posted to Discord ({0} message(s))." -f $chunks.Count) -ForegroundColor Green
-        } catch {
-            Write-Host ("Discord post failed: {0}" -f $_.Exception.Message) -ForegroundColor Red
-        }
-    }
-}
-if ($danger -gt 0) { exit 1 } else { exit 0 }
+ 
